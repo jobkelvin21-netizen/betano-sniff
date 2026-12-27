@@ -12,9 +12,9 @@ Requires:
     py -m playwright install chrome
 
 Usage:
-    py betano_tracker_sniff.py --url "https://www.betano.ng/live/football/"
-    py betano_tracker_sniff.py --url "https://www.betano.ng/" --event 96609520
-    py betano_tracker_sniff.py --url "https://www.betano.ng/" --raw
+    py betano_tracker_sniff.py
+    py betano_tracker_sniff.py --event 96609520
+    py betano_tracker_sniff.py --url "https://www.betano.ng/live/football/" --raw
 """
 from __future__ import annotations
 
@@ -54,6 +54,15 @@ log = logging.getLogger("sniff")
 
 def stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def clean_url(raw: str) -> str:
+    """Strip quotes and invisible characters that break Page.navigate."""
+    cleaned = raw.strip().strip("\"'").strip()
+    cleaned = re.sub(r"[\u00a0\u200b-\u200d\ufeff]", "", cleaned)
+    if cleaned and not re.match(r"^https?://", cleaned, re.I):
+        cleaned = "https://" + cleaned
+    return cleaned
 
 
 def split_signalr_binary(buf: bytes) -> list[bytes]:
@@ -222,8 +231,12 @@ class Sniffer:
 
             try:
                 self.open_for(self.args.event)
-                await page.goto(self.args.url, wait_until="domcontentloaded")
+                try:
+                    await page.goto(self.args.url, wait_until="domcontentloaded")
+                except Exception as exc:
+                    log.warning("navigation failed (%s) — navigate manually", exc)
                 await self._dismiss_cookies(page)
+
                 print("\n\033[33mClick the match you want, then press Pitch.\033[0m", flush=True)
                 if not self.args.event:
                     print("Watching for the match URL...\n", flush=True)
@@ -291,10 +304,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    args.url = clean_url(args.url)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
+    log.debug("target url %s", args.url)
     try:
         asyncio.run(Sniffer(args).run())
     except KeyboardInterrupt:
