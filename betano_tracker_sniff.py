@@ -2,18 +2,19 @@
 """
 betano_tracker_sniff.py
 
-Opens the Betano live football page in real Chrome. You click the match you
-want. The script watches the URL for the event id, then decodes every
-tracker-bearing WebSocket frame for that match to stdout and a JSONL file.
+Opens the Betano live page in real Chrome and captures tracker WebSocket
+frames. You click the match; the script reads the event id off the URL and
+splits output per match. Frames are written from the moment the page loads,
+so nothing is lost before you click.
 
 Requires:
-    py -m pip install playwright
+    py -m pip install playwright msgpack
     py -m playwright install chrome
 
 Usage:
-    py betano_tracker_sniff.py
-    py betano_tracker_sniff.py --url "https://www.betano.br/pt/live/futebol/"
-    py betano_tracker_sniff.py --raw
+    py betano_tracker_sniff.py --url "https://www.betano.ng/live/football/"
+    py betano_tracker_sniff.py --url "https://www.betano.ng/" --event 96609520
+    py betano_tracker_sniff.py --url "https://www.betano.ng/" --raw
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ from urllib.parse import urlparse
 from playwright.async_api import async_playwright, Page, WebSocket
 
 RS = "\x1e"
-EVENT_ID_RE = re.compile(r"/(?:event|evento|match)/(\d{4,})")
+EVENT_ID_RE = re.compile(r"/(\d{6,})/?(?:[?#]|$)")
 ID_IN_PAYLOAD_RE = re.compile(
     r'"(?:eventId|matchId|fixtureId|event_id|match_id)"\s*:\s*"?(\d{4,})'
 )
@@ -53,10 +54,6 @@ log = logging.getLogger("sniff")
 
 def stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
-def split_signalr_text(payload: str) -> list[str]:
-    return [c.strip() for c in payload.split(RS) if c.strip()]
 
 
 def split_signalr_binary(buf: bytes) -> list[bytes]:
@@ -82,14 +79,15 @@ def split_signalr_binary(buf: bytes) -> list[bytes]:
 
 
 def decode_payload(payload) -> list[dict]:
-    """Turn one frame into a list of message dicts, JSON or MessagePack."""
+    """Turn one frame into message dicts, JSON or MessagePack."""
     if isinstance(payload, (bytes, bytearray)):
         out: list[dict] = []
         for record in split_signalr_binary(bytes(payload)):
             try:
-                import msgpack  # optional
+                import msgpack  # optional dependency
 
-                out.append(msgpack.unpackb(record, raw=False))
+                unpacked = msgpack.unpackb(record, raw=False)
+                out.append(unpacked if isinstance(unpacked, dict) else {"_value": unpacked})
                 continue
             except Exception:
                 pass
@@ -100,7 +98,9 @@ def decode_payload(payload) -> list[dict]:
         return out
 
     out = []
-    for chunk in split_signalr_text(payload):
+    for chunk in (c.strip() for c in payload.split(RS)):
+        if not chunk:
+            continue
         try:
             out.append(json.loads(chunk))
         except json.JSONDecodeError:
@@ -121,6 +121,7 @@ class Sniffer:
         self.seen = 0
         self.kept = 0
         self.sockets = 0
+        self.last_url = ""
 
     # ---- browser wiring -------------------------------------------------
 
@@ -129,14 +130,12 @@ class Sniffer:
             return
         self.pages.add(page)
         page.on("websocket", self._on_ws)
-        log.debug("attached to page %s", page.url)
 
     def _on_ws(self, ws: WebSocket) -> None:
         self.sockets += 1
         host = urlparse(ws.url).hostname or ""
         operator = host == self.host or host.endswith("." + self.host)
-        label = "operator" if operator else "third-party"
-        log.info("ws open [%s] %s", label, ws.url)
+        log.info("ws open [%s] %s", "operator" if operator else "third-party", ws.url)
         ws.on("framereceived", lambda p: self._on_frame(ws.url, operator, p))
         ws.on("close", lambda _: log.debug("ws closed %s", ws.url))
 
@@ -163,7 +162,7 @@ class Sniffer:
             for msg in decode_payload(payload):
                 self._emit(ws_url, msg, scoped)
         except Exception:
-            log.exception("frame handler failed")
+            log.debug("frame handler failed", exc_info=True)
 
     def _emit(self, ws_url: str, msg: dict, scoped: bool) -> None:
         if self.fh is None:
@@ -171,6 +170,7 @@ class Sniffer:
         self.kept += 1
         record = {
             "ts": stamp(),
+            "event": self.current_id,
             "ws": ws_url,
             "scoped": scoped,
             "type": msg.get("type"),
@@ -184,14 +184,21 @@ class Sniffer:
 
     # ---- output rotation -------------------------------------------------
 
-    def open_for(self, event_id: str) -> None:
+    def _open(self, name: str) -> None:
+        self.close_file()
+        path = self.out_dir / name
+        self.fh = path.open("a", encoding="utf-8")
+        print(f"\n\033[32m[writing]\033[0m {path.resolve()}", flush=True)
+
+    def open_for(self, event_id: str | None) -> None:
         if event_id == self.current_id:
             return
-        self.close_file()
         self.current_id = event_id
-        path = self.out_dir / f"tracker-{event_id}-{int(time.time())}.jsonl"
-        self.fh = path.open("a", encoding="utf-8")
-        print(f"\n\033[32m[capturing event {event_id}]\033[0m -> {path.resolve()}", flush=True)
+        if event_id:
+            self._open(f"tracker-{event_id}-{int(time.time())}.jsonl")
+            print(f"\033[32m[capturing event {event_id}]\033[0m", flush=True)
+        else:
+            self._open(f"session-{int(time.time())}.jsonl")
 
     def close_file(self) -> None:
         if self.fh is not None:
@@ -214,27 +221,44 @@ class Sniffer:
             self.attach_page(page)
 
             try:
+                self.open_for(self.args.event)
                 await page.goto(self.args.url, wait_until="domcontentloaded")
                 await self._dismiss_cookies(page)
-                print("\n\033[33mClick the match you want in the browser window.\033[0m", flush=True)
-                print("Waiting for an event page...\n", flush=True)
+                print("\n\033[33mClick the match you want, then press Pitch.\033[0m", flush=True)
+                if not self.args.event:
+                    print("Watching for the match URL...\n", flush=True)
 
                 deadline = time.time() + self.args.timeout if self.args.timeout else None
                 while True:
-                    match = EVENT_ID_RE.search(page.url)
-                    if match:
-                        self.open_for(match.group(1))
-                    if deadline and time.time() > deadline:
-                        log.warning("timeout waiting for a match click")
+                    try:
+                        url = page.url
+                    except Exception:
+                        log.warning("browser window closed")
                         break
-                    await asyncio.sleep(0.4)
+
+                    if url != self.last_url:
+                        self.last_url = url
+                        log.debug("url -> %s", url)
+                        match = EVENT_ID_RE.search(url)
+                        if match:
+                            self.open_for(match.group(1))
+                        elif self.current_id:
+                            self.open_for(None)
+
+                    if deadline and time.time() > deadline:
+                        log.warning("click timeout reached")
+                        break
+                    await asyncio.sleep(0.35)
             finally:
                 self.close_file()
                 print(
                     f"\n[stats] sockets={self.sockets} frames={self.seen} kept={self.kept}",
                     flush=True,
                 )
-                await ctx.close()
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
 
     @staticmethod
     async def _dismiss_cookies(page: Page) -> None:
@@ -251,7 +275,8 @@ class Sniffer:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Capture Betano tracker websocket frames.")
-    ap.add_argument("--url", default="https://www.betano.co/en/live/soccer/")
+    ap.add_argument("--url", default="https://www.betano.ng/live/football/")
+    ap.add_argument("--event", help="force an event id and skip URL detection")
     ap.add_argument("--pattern", default=DEFAULT_PATTERN)
     ap.add_argument("--raw", action="store_true", help="no keyword filter")
     ap.add_argument("--any", action="store_true", help="keep unscoped operator frames")
@@ -259,7 +284,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--outdir", default="./captures")
     ap.add_argument("--channel", default="chrome", choices=("chrome", "chromium", "msedge"))
     ap.add_argument("--headless", action="store_true")
-    ap.add_argument("--timeout", type=int, default=180, help="seconds to wait for a click")
+    ap.add_argument("--timeout", type=int, default=0, help="seconds to wait for a click, 0 = forever")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap
 
