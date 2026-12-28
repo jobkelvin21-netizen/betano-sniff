@@ -3,10 +3,9 @@
 pip install -U websockets playwright
 
 py sb_odds.py capture "<live match url>"     (once per match)
-py sb_odds.py run                            (browserless, prints everything live)
-py sb_odds.py run --only 18,68               (only these markets)
+py sb_odds.py run                            (browserless, live)
 """
-import argparse, asyncio, base64, json, re, sys, time
+import argparse, asyncio, base64, json, re, sys
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -16,13 +15,19 @@ import websockets
 SAVE = Path("sb_sub.json")
 LOG = Path("sb_live.log")
 
+# market id -> (name, outcome ids to show)
+MARKETS = {
+    "62": ("1H NEXT GOAL", ("6", "7", "8")),
+    "8":  ("FT NEXT GOAL", ("6", "7", "8")),
+    "68": ("1H OVER",      ("12",)),
+    "18": ("FT OVER",      ("12",)),
+}
 
-def now():
-    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+match_state = {"score": "?", "clock": "?", "period": "?"}
 
 
 def out(line, log):
-    line = f"{now()}  {line}"
+    line = f"{datetime.now().strftime('%H:%M:%S.%f')[:-3]}  {line}"
     print(line, flush=True)
     log.write(line + "\n")
     log.flush()
@@ -66,24 +71,56 @@ async def capture(url):
 
 
 def decode(text):
-    """Return the readable content of a frame. Falls back to the raw frame."""
     try:
         body = json.loads(text[text.index("["):])[1]
         if isinstance(body.get("data"), str):
             body = json.loads(body["data"])
         raw = body["body"]
-        return base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace")
+        return json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)))
     except Exception:
-        return text
+        return None
 
 
-def wanted(content, only):
-    if not only:
-        return True
-    try:
-        return str(json.loads(content)[0]).split("^")[5] in only
-    except Exception:
-        return False
+def handle(data, log):
+    # score / clock message
+    if isinstance(data, dict):
+        if "eventScore" in data:
+            old = (match_state["score"], match_state["period"])
+            match_state["score"] = data["eventScore"]
+            match_state["clock"] = data.get("eventPlayedTime", "?")
+            match_state["period"] = data.get("eventMatchStatus", "?")
+            if old != (match_state["score"], match_state["period"]):
+                out("=== SCORE {score}  {clock}  {period} ===".format(**match_state), log)
+        return
+
+    if not isinstance(data, list) or not data:
+        return
+    topic = str(data[0]).split("^")
+    if len(topic) < 8 or topic[5] not in MARKETS:
+        return
+    market, spec, kind = topic[5], topic[6], topic[-1]
+    name, ids = MARKETS[market]
+    head = "[{score} {clock} {period}]".format(**match_state) + f" {name} {spec}"
+
+    if kind == "status":                      # lock / unlock messages, shown raw
+        out(f"{head} STATUS {data[1:]}", log)
+        return
+    if kind != "odds" or not isinstance(data[-1], list):
+        return
+
+    picks = []
+    for item in data[-1]:
+        f = str(item).split("#")
+        if len(f) < 4 or f[0] not in ids:
+            continue
+        try:
+            prob = f" (p {float(f[-1]):.3f})"
+        except ValueError:
+            prob = ""
+        lock = "" if f[3] == "1" else " LOCKED"
+        picks.append(f"{f[1]} {f[2]}{prob}{lock}")
+    if picks:
+        out(f"{head} status {data[2]} | " + " | ".join(picks), log)
 
 
 async def run(a, log):
@@ -98,21 +135,14 @@ async def run(a, log):
         frames = [re.sub(r"sr:match:\d+", f"sr:match:{a.match}", f) for f in frames]
     if a.tournament:
         frames = [re.sub(r"sr:tournament:\d+", f"sr:tournament:{a.tournament}", f) for f in frames]
-    only = {x for x in a.only.split(",") if x}
 
     async def ping(ws, every):                # EIO3: the client pings
         while True:
             await asyncio.sleep(every)
             await ws.send("2")
 
-    async def alive(stats):                   # proof it is still running
-        while True:
-            await asyncio.sleep(10)
-            out(f"-- alive: {stats['n']} data messages, "
-                f"last {time.time() - stats['last']:.0f}s ago", log)
-
     while True:
-        tasks = []
+        task = None
         try:
             async with websockets.connect(
                     url, origin=cfg["origin"], user_agent_header=cfg["ua"],
@@ -124,29 +154,21 @@ async def run(a, log):
                 for f in frames:
                     await ws.send(f)
                 out(f"connected, {len(frames)} frames sent", log)
-                stats = {"n": 0, "last": time.time()}
-                tasks.append(asyncio.create_task(alive(stats)))
                 if eio == "3":
-                    tasks.append(asyncio.create_task(
-                        ping(ws, info.get("pingInterval", 25000) / 1000)))
+                    task = asyncio.create_task(
+                        ping(ws, info.get("pingInterval", 25000) / 1000))
                 while True:
                     msg = await asyncio.wait_for(ws.recv(), timeout=60)
                     if msg == "2":            # EIO4: the server pings
                         await ws.send("3")
                         continue
-                    if msg == "3" or str(msg).startswith("40"):
-                        continue
-                    stats["n"] += 1
-                    stats["last"] = time.time()
-                    content = decode(str(msg))
-                    if wanted(content, only):
-                        out(content, log)
+                    handle(decode(str(msg)), log)
         except Exception as e:
             out(f"reconnecting: {type(e).__name__}: {e}", log)
             await asyncio.sleep(2)
         finally:
-            for t in tasks:
-                t.cancel()
+            if task:
+                task.cancel()
 
 
 if __name__ == "__main__":
@@ -156,7 +178,6 @@ if __name__ == "__main__":
     ap.add_argument("url", nargs="?")
     ap.add_argument("--match")
     ap.add_argument("--tournament")
-    ap.add_argument("--only", default="", help="market ids, e.g. 18,68")
     a = ap.parse_args()
     try:
         if a.mode == "capture":
