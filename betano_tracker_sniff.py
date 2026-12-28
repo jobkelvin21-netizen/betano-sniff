@@ -2,9 +2,12 @@
 """
 betano_tracker_sniff.py - tracker feed for one football match, no clicking.
 
+Runs until Ctrl+C. Discovers hubs in the background and adopts the first
+tracker-looking one if --hub is not given.
+
 py -m pip install playwright lz4
-py betano_tracker_sniff.py --discover            # find the real hub path first
-py betano_tracker_sniff.py --event MATCH_ID --hub wss://...
+py betano_tracker_sniff.py --event MATCH_ID
+py betano_tracker_sniff.py --event MATCH_ID --hub wss://...   # skip discovery
 """
 import argparse
 import asyncio
@@ -14,21 +17,20 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import lz4.frame
 from playwright.async_api import async_playwright
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 RS = "\x1e"
+BASE = "wss://www.betano.ng"
 
-# pitch hub is the known one; tracker is its sibling service, so this is the guess
 PITCH_URL = "wss://www.betano.ng/sbpitches/statsstream/matchhub"
 TRACKER_URL = "wss://www.betano.ng/sbtracker/trackerstream/matchhub"
 
-# targets to try if the default gets no data
 TARGETS = ["Subscribe", "SubscribeMatch", "SubscribeTracker", "SubscribeMatchTracker"]
 
-# generic: url, match, target, extra args. Reopened if it closes.
 OPEN_SOCKET = r"""([url, match, target, extra]) => {
   const old = window.__feed;
   if (old && old.readyState < 2) return;
@@ -52,31 +54,36 @@ GET_INFO = r"""async url => {
   return r.ok ? await r.json() : null;
 }"""
 
-# performance entries that look like feed endpoints
 DISCOVER_NET = r"""() => {
   const out = new Set();
   for (const e of performance.getEntriesByType("resource")) {
-    if (/stream|hub|track|pitches|stats/i.test(e.name)) out.add(e.name);
+    if (/hub|stream|sportsbook|danae|pitches|stats/i.test(e.name)) out.add(e.name);
   }
   return [...out];
 }"""
 
-# string literals inside the page's bundles
 DISCOVER_JS = r"""async () => {
-  const hits = new Set();
-  const srcs = [...document.querySelectorAll("script[src]")].map(s => s.src);
-  for (const s of srcs.slice(0, 15)) {
+  const urls = new Set([...document.querySelectorAll("script[src]")].map(s => s.src)
+    .filter(s => /hub|stream|sportsbook|danae|pitches|stats/i.test(s)));
+  for (const e of performance.getEntriesByType("resource"))
+    if (/hub|stream|sportsbook|danae/i.test(e.name)) urls.add(e.name);
+
+  const out = [];
+  for (const u of urls) {
     try {
-      const t = await (await fetch(s)).text();
-      for (const m of t.matchAll(/["'`]([^"'`]*(?:stream|tracker|pitches)[^"'`]*)["'`]/gi)) {
-        hits.add(m[1]);
-      }
+      const t = await (await fetch(u)).text();
+      for (const m of t.matchAll(/wss?:\/\/[^"'`\s)]+/g)) out.push("WS " + m[1]);
+      for (const m of t.matchAll(/["'`]\/?([a-z0-9]+\/(?:stats|tracker|pitches)[a-z]*\/[a-z0-9]+hub)["'`]/gi))
+        out.push("HUB " + m[1]);
+      for (const m of t.matchAll(/["'`](sb[a-z]{3,})["'`]/g)) out.push("SVC " + m[1]);
+      for (const m of t.matchAll(/["'`]([a-z]*hub)["'`]/gi)) out.push("NAME " + m[1]);
+      const i = t.indexOf("statsstream");
+      if (i >= 0) out.push("CTX " + t.slice(Math.max(0, i - 250), i + 250).replace(/\s+/g, " "));
     } catch (e) {}
   }
-  return [...hits].slice(0, 300);
+  return [...new Set(out)].slice(0, 400);
 }"""
 
-# only types we have confirmed; add card/corner/etc once you spot the number
 EVENT_NAMES = {0: "PLAY", 8: "GOAL"}
 
 
@@ -84,8 +91,26 @@ def clock():
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
 
+def hub_candidates(lines):
+    """Pull full wss urls that look like a tracker hub, not pitch/contenthub."""
+    found = []
+    for line in lines:
+        if line.startswith("HUB "):
+            path = line[4:].lstrip("/")
+            url = f"{BASE}/{path}"
+        elif line.startswith("WS "):
+            url = line[3:]
+        else:
+            continue
+        if "contenthub" in url or "pitches" in url:
+            continue
+        if "track" in url or "stats" in url:
+            found.append(url)
+    return found
+
+
 class Watcher:
-    def __init__(self, match, out_dir):
+    def __init__(self, match, out_dir, dump=False):
         self.match = match
         self.exact = out_dir / "tracker_goals.txt"
         self.team_score = None
@@ -95,7 +120,9 @@ class Watcher:
         self.unknown = out_dir / f"other_tracker_events_{match}.txt"
         self.last = time.time()
         self.targets = {}
-        self.sniffed = set()
+        self.hubs = {}
+        self.dump = dump
+        self.out_dir = out_dir
 
     def set_teams(self, info):
         match = ((info or {}).get("data") or {}).get("match") or {}
@@ -116,7 +143,7 @@ class Watcher:
     def scoreline(self, score):
         return ", ".join(f"{self.team(t)}: {g}" for t, g in score.items())
 
-    # ---- tracker feed --------------------------------------------------
+    # ---- feed ----------------------------------------------------------
 
     def tracker(self, item, snapshot=False):
         try:
@@ -139,8 +166,9 @@ class Watcher:
             name = ", ".join(flags).upper()
         line = (f"{clock()} min {ev.get('event_match_minute')} | "
                 f"{self.team(data.get('team_id'))} | {name}")
-        if data.get("comment") or data.get("text"):
-            line += f" | {data.get('comment') or data.get('text')}"
+        note = data.get("comment") or data.get("text")
+        if note:
+            line += f" | {note}"
         print(line, flush=True)
         if kind not in EVENT_NAMES:
             with self.unknown.open("a", encoding="utf-8") as fh:
@@ -169,7 +197,7 @@ class Watcher:
             print(f"\033[32m>>> GOAL: {self.team(team)} "
                   f"(min {ev.get('event_match_minute')})\033[0m", flush=True)
 
-    # ---- contenthub: home/away check -----------------------------------
+    # ---- contenthub ----------------------------------------------------
 
     def content(self, node, inside=False):
         if isinstance(node, str) and node.startswith("BCJNG"):
@@ -199,11 +227,18 @@ class Watcher:
                           f"away {new[1]}]", flush=True)
             self.content(value, here)
 
-    # ---- frames ---------------------------------------------------------
+    # ---- frames --------------------------------------------------------
 
-    def frame(self, label, payload):
+    def frame(self, label, url, payload):
         if isinstance(payload, bytes):
             return
+        host = urlparse(url).path
+        self.hubs[host] = self.hubs.get(host, 0) + 1
+        if self.dump:
+            name = host.strip("/").replace("/", "_") or "root"
+            with (self.out_dir / f"raw_{name}.log").open("a",
+                                                         encoding="utf-8") as fh:
+                fh.write(f"--- {clock()}\n{payload}\n")
         for chunk in payload.split(RS):
             try:
                 msg = json.loads(chunk)
@@ -221,7 +256,6 @@ class Watcher:
                 if msg.get("error"):
                     print(f"FEED ERROR ({target}): {msg['error']}", flush=True)
 
-                # don't filter on target: anything carrying our match id is ours
                 for arg in msg.get("arguments") or []:
                     if isinstance(arg, str) and arg.startswith("BCJNG"):
                         self.content(arg)
@@ -238,24 +272,40 @@ class Watcher:
                 print("frame error:", repr(exc), flush=True)
 
 
-async def discover(page):
-    print("[discover] network entries:")
-    for name in await page.evaluate(DISCOVER_NET):
-        print("   ", name)
-    print("[discover] bundle strings (wss/hub candidates):")
-    for name in await page.evaluate(DISCOVER_JS):
-        print("   ", name)
-    print("\nPick the tracker hub (not sbpitches/statsstream) and pass it "
-          "with --hub.")
+async def discover(page, watcher, state):
+    """Background: print new hub findings forever, adopt a tracker candidate."""
+    seen = set()
+    while True:
+        try:
+            lines = []
+            lines += await page.evaluate(DISCOVER_NET)
+            lines += await page.evaluate(DISCOVER_JS)
+            fresh = [ln for ln in lines if ln not in seen]
+            seen.update(fresh)
+            for ln in fresh:
+                print(f"[discover] {ln}", flush=True)
+            if fresh:
+                for cand in hub_candidates(fresh):
+                    if state["hub"] is None and not state["switched"]:
+                        state["hub"] = cand
+                        state["switched"] = True
+                        print(f"[auto] hub -> {cand}", flush=True)
+                        break
+        except Exception as exc:
+            print(f"[discover] {type(exc).__name__}: {exc}", flush=True)
+        await asyncio.sleep(30)
 
 
 async def run(args, watcher):
     def on_ws(ws):
-        for label in ("statsstream", "contenthub", "trackerstream"):
-            if label in ws.url:
-                print(f"[connected] {ws.url}", flush=True)
-                ws.on("framereceived", lambda p, s=label: watcher.frame(s, p))
-                ws.on("close", lambda _, s=label: print(f"[closed] {s}"))
+        label = "contenthub" if "contenthub" in ws.url else "feed"
+        print(f"[ws] {ws.url}", flush=True)
+        ws.on("framereceived", lambda p, u=ws.url, s=label: watcher.frame(s, u, p))
+        ws.on("close", lambda _: print(f"[closed] {ws.url}", flush=True))
+
+    state = {"hub": args.hub, "switched": False}
+    if state["hub"] is None and args.tracker:
+        state["hub"] = TRACKER_URL
 
     async with async_playwright() as p:
         ctx = await p.chromium.launch_persistent_context(
@@ -272,56 +322,74 @@ async def run(args, watcher):
             print("navigate manually:", exc)
 
         if args.discover:
-            await page.wait_for_timeout(8000)
-            await discover(page)
-            return
+            asyncio.create_task(discover(page, watcher, state))
 
-        hub = args.hub or (TRACKER_URL if args.tracker else PITCH_URL)
-        print(f"Watching match {args.event} on {hub} "
-              f"(target {args.target})", flush=True)
+        print(f"Watching match {args.event}. Ctrl+C to stop.", flush=True)
+        if state["hub"]:
+            print(f"[hub] {state['hub']} (target {args.target})", flush=True)
+        else:
+            print("[hub] none yet — waiting for discovery", flush=True)
 
-        while ctx.pages:
-            current = ctx.pages[0]
-            if "betano.ng" in current.url:
-                if not watcher.teams:
-                    try:
-                        watcher.set_teams(await current.evaluate(
-                            GET_INFO, INFO_URL.format(args.event)))
-                    except Exception as exc:
-                        print("team names not loaded yet:", exc)
+        rounds = 0
+        while True:
+            rounds += 1
+            pages = [pg for pg in ctx.pages if "betano.ng" in pg.url]
+            if not pages:
+                if rounds % 5 == 1:
+                    print("[wait] no betano page open", flush=True)
+                await asyncio.sleep(3)
+                continue
+            current = pages[0]
+            page = current
+
+            if not watcher.teams:
+                try:
+                    watcher.set_teams(await current.evaluate(
+                        GET_INFO, INFO_URL.format(args.event)))
+                except Exception as exc:
+                    print("team names not loaded yet:", exc)
+
+            if state["hub"]:
                 try:
                     await current.evaluate(
-                        OPEN_SOCKET, [hub, args.event, args.target,
-                                      json.loads(args.args)])
+                        OPEN_SOCKET, [state["hub"], args.event,
+                                      args.target, json.loads(args.args)])
                 except Exception:
                     pass  # page still loading
+
             if time.time() - watcher.last > 30:
                 print(f"[no data for 30s, total {watcher.count}, "
-                      f"targets seen {watcher.targets or '{}'}]", flush=True)
+                      f"targets seen {watcher.targets or '{}'}, "
+                      f"hubs {watcher.hubs or '{}'}]", flush=True)
                 watcher.last = time.time()
             await asyncio.sleep(3)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--event", help="football match ID")
-    ap.add_argument("--hub", help="tracker hub url (overrides --tracker)")
+    ap.add_argument("--event", required=True, help="football match ID")
+    ap.add_argument("--hub", help="explicit hub url, disables auto-adopt")
     ap.add_argument("--tracker", action="store_true",
-                    help="use the built-in tracker hub guess")
+                    help="start on the built-in tracker hub guess")
     ap.add_argument("--target", default="Subscribe", choices=TARGETS)
     ap.add_argument("--args", default="[]",
                     help='extra subscribe arguments, JSON list, e.g. "[\\"en\\"]"')
-    ap.add_argument("--discover", action="store_true",
-                    help="print candidate hub urls from the page and exit")
+    ap.add_argument("--no-discover", dest="discover", action="store_false",
+                    help="turn off background discovery")
+    ap.add_argument("--dump", action="store_true", help="save raw frames")
     args = ap.parse_args()
-    if not args.discover and not args.event:
-        ap.error("--event is required")
+
     out_dir = Path("captures")
     out_dir.mkdir(exist_ok=True)
+    watcher = Watcher(args.event, out_dir, dump=args.dump)
     try:
-        asyncio.run(run(args, Watcher(args.event or "", out_dir)))
+        asyncio.run(run(args, watcher))
     except KeyboardInterrupt:
-        print("stopped")
+        print(f"\nstopped | events {watcher.count} | targets {watcher.targets} "
+              f"| hubs {watcher.hubs}")
+        if watcher.teams:
+            print("teams " + " | ".join(f"{v} = {k}"
+                                        for k, v in watcher.teams.items()))
 
 
 if __name__ == "__main__":
