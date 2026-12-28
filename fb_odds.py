@@ -96,7 +96,7 @@ def handle(data, log):
                 out("=== SCORE {score}  {clock}  {period} ===".format(**match_state), log)
         return
 
-    if not isinstance(data, list) or not data:
+    if not isinstance(data, list) or len(data) < 3:
         return
     topic = str(data[0]).split("^")
     if len(topic) < 8 or topic[5] not in MARKETS:
@@ -106,19 +106,22 @@ def handle(data, log):
     head = "[{score} {clock} {period}]".format(**match_state) + f" {name} {spec}"
 
     if kind == "status":
-        out(f"{head} STATUS {data[1:]}", log)
+        out(f"{head} STATUS {data[2]}", log)
         return
-    if kind != "odds" or not isinstance(data[-1], list):
+    if kind != "odds":
         return
 
+    # the outcomes list is not always last (football.com adds a null after it)
+    outcomes = next((x for x in data if isinstance(x, list)), [])
+
     picks = []
-    for item in data[-1]:
+    for item in outcomes:
         f = str(item).split("#")
         if len(f) < 4 or f[0] not in ids:
             continue
         try:
-            prob = f" (p {float(f[-1]):.3f})"
-        except ValueError:
+            prob = f" (p {float(f[6]):.3f})"
+        except (ValueError, IndexError):
             prob = ""
         lock = "" if f[3] == "1" else " LOCKED"
         picks.append(f"{f[1]} {f[2]}{prob}{lock}")
