@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-betano_tracker_sniff.py - pitch feed for one football match.
+betano_tracker_sniff.py - live events from Betano's pitch feed or Sportradar.
 
 py -m pip install playwright lz4
-py betano_tracker_sniff.py --event MATCH_ID           (watch a match)
-py betano_tracker_sniff.py --event MATCH_ID --find    (record what the site uses)
+py betano_tracker_sniff.py --event MATCH_ID
 """
 import argparse
 import asyncio
 import base64
 import json
+import re
 import sys
 import time
 from datetime import datetime
@@ -21,7 +21,9 @@ from playwright.async_api import async_playwright
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 RS = "\x1e"
 PITCH_URL = "wss://www.betano.ng/sbpitches/statsstream/matchhub"
-FIND_WORDS = ("pitch", "stats", "tracker", "widget", "visuali", "match")
+INFO_URL = "/api/statsstream/{}/info/aggregated/?lang=en"
+GISMO = re.compile(r"sportradar\.com/.*/gismo/(\w+)/(\d+)")
+EVENT_NAMES = {0: "PLAY", 8: "GOAL"}
 
 # our own pitch socket inside the page, reopened if it closes
 OPEN_PITCH = r"""([url, match]) => {
@@ -40,68 +42,30 @@ OPEN_PITCH = r"""([url, match]) => {
   };
 }"""
 
-
-INFO_URL = "/api/statsstream/{}/info/aggregated/?lang=en"
-
 # runs inside the Betano page, so it uses the same session
 GET_INFO = r"""async url => {
   const r = await fetch(url);
-  const body = r.ok ? await r.json() : {};
-  return {...body, http_status: r.status};
+  return r.ok ? await r.json() : null;
 }"""
-
-# only types we have confirmed; add yellow card etc. once you spot the number
-EVENT_NAMES = {0: "PLAY", 8: "GOAL"}
 
 
 def clock():
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
 
-class Finder:
-    """Records the requests and sockets the site itself uses."""
-
-    def __init__(self, out_dir, match):
-        self.path = out_dir / f"tracker_log_{match}.txt"
-
-    def log(self, text):
-        print(text[:300], flush=True)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{clock()} {text[:1500]}\n")
-
-    def request(self, req):
-        if req.resource_type in ("xhr", "fetch", "document"):
-            if any(w in req.url.lower() for w in FIND_WORDS):
-                self.log(f"REQUEST {req.url}")
-
-    def websocket(self, ws):
-        self.log(f"SOCKET {ws.url}")
-        if "contenthub" in ws.url:
-            return
-        seen = {"SENT": 0, "GOT": 0}
-
-        def show(kind, data):
-            if seen[kind] < 5:
-                seen[kind] += 1
-                self.log(f"{kind} {ws.url[:60]} {data!r}")
-
-        ws.on("framesent", lambda d: show("SENT", d))
-        ws.on("framereceived", lambda d: show("GOT", d))
-
-
 class Watcher:
     def __init__(self, match, out_dir):
         self.match = match
-        self.exact = out_dir / "pitch_goals.txt"
+        self.out_dir = out_dir
+        self.teams = {}              # team_id -> "HOME name" / "AWAY name"
         self.team_score = None
         self.feed_score = None
-        self.count = 0
-        self.teams = {}             # team_id -> "HOME name" / "AWAY name"
-        self.info_shown = False
-        self.unknown = out_dir / f"other_events_{match}.txt"
+        self.on_betano_feed = True   # False once Betano says it has no match
+        self.sr_seen = set()
+        self.sr_scores = {}
         self.last = time.time()
 
-    # ---- team names ----------------------------------------------------
+    # ---- Betano pitch feed ---------------------------------------------
 
     def set_teams(self, info):
         match = ((info or {}).get("data") or {}).get("match") or {}
@@ -111,21 +75,12 @@ class Watcher:
                 self.teams[str(team_id)] = (
                     f"{side.upper()} {match.get(side + '_team')}")
         if self.teams:
-            print("\n" + " | ".join(f"{v} = {k}"
-                                    for k, v in self.teams.items()), flush=True)
-        elif not self.info_shown:
-            self.info_shown = True
-            print("INFO REPLY:", json.dumps(info)[:600], flush=True)
+            print(" | ".join(self.teams.values()), flush=True)
 
     def team(self, team_id):
         if team_id is None:
             return "-"
         return self.teams.get(str(team_id), f"team {team_id}")
-
-    def scoreline(self, score):
-        return ", ".join(f"{self.team(t)}: {g}" for t, g in score.items())
-
-    # ---- pitch feed ----------------------------------------------------
 
     def pitch(self, item, snapshot=False):
         try:
@@ -134,7 +89,6 @@ class Watcher:
                 return
         except (ValueError, AttributeError):
             return
-        self.count += 1
         self.last = time.time()
         data = ev.get("event_data") or {}
         flags = [k[3:].replace("_", " ") for k in (
@@ -148,22 +102,22 @@ class Watcher:
                 f"{self.team(data.get('team_id'))} | {name}")
         print(line, flush=True)
         if kind not in EVENT_NAMES:
-            # keep these so card/corner numbers can be worked out
-            with self.unknown.open("a", encoding="utf-8") as fh:
+            path = self.out_dir / f"other_events_{self.match}.txt"
+            with path.open("a", encoding="utf-8") as fh:
                 fh.write(f"{line} | {json.dumps(ev)}\n")
         if data.get("score"):
-            self.score(item, ev, data, snapshot)
+            self.score(ev, data, snapshot)
 
-    def score(self, item, ev, data, snapshot):
+    def score(self, ev, data, snapshot):
         new = {str(r["team_id"]): int(r["goals"]) for r in data["score"]}
         old, self.team_score = self.team_score, new
         if old == new:
             return
-        exact = item if isinstance(item, str) else json.dumps(item)
-        print(f"\n\a===== SCORE  {self.scoreline(new)} =====")
-        print(f"EXACT PITCH MESSAGE:\n{exact}", flush=True)
-        with self.exact.open("a", encoding="utf-8") as fh:
-            fh.write(f"--- {clock()} {old} -> {new}\n{exact}\n")
+        text = ", ".join(f"{self.team(t)}: {g}" for t, g in new.items())
+        print(f"\n\a===== SCORE  {text} =====", flush=True)
+        path = self.out_dir / "pitch_goals.txt"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"--- {clock()} {old} -> {new}\n{json.dumps(ev)}\n")
 
         if old is not None:
             scorers = [t for t in new if new[t] > old.get(t, 0)]
@@ -175,7 +129,47 @@ class Watcher:
             print(f"\033[32m>>> GOAL: {self.team(team)} "
                   f"(min {ev.get('event_match_minute')})\033[0m", flush=True)
 
-    # ---- contenthub: home/away check -----------------------------------
+    # ---- Sportradar tracker --------------------------------------------
+
+    async def sportradar(self, resp):
+        found = GISMO.search(resp.url)
+        if not found:
+            return
+        kind, sr_id = found.groups()
+        if not kind.startswith(("match_", "stats_match")):
+            return
+        try:
+            body = await resp.json()
+            path = self.out_dir / f"sr_{sr_id}.jsonl"
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": clock(), "kind": kind,
+                                     "body": body}) + "\n")
+            for doc in body.get("doc") or []:
+                if isinstance(doc.get("data"), dict):
+                    self.sr_data(sr_id, doc["data"])
+        except Exception as exc:
+            print(f"{kind}: could not read reply: {exc!r}", flush=True)
+
+    def sr_data(self, sr_id, data):
+        result = (data.get("match") or {}).get("result") or {}
+        score = (result.get("home"), result.get("away"))
+        if None not in score and self.sr_scores.get(sr_id) != score:
+            self.sr_scores[sr_id] = score
+            self.last = time.time()
+            print(f"{clock()} [SR {sr_id}] SCORE {score[0]} - {score[1]}",
+                  flush=True)
+
+        for ev in data.get("events") or []:
+            key = (sr_id, ev.get("_id"), ev.get("type"))
+            if key in self.sr_seen:
+                continue
+            self.sr_seen.add(key)
+            self.last = time.time()
+            print(f"{clock()} [SR {sr_id}] min {ev.get('time')} | "
+                  f"{ev.get('team') or '-'} | "
+                  f"{ev.get('name') or ev.get('type')}", flush=True)
+
+    # ---- contenthub: home/away score check -----------------------------
 
     def content(self, node, inside=False):
         if isinstance(node, str) and node.startswith("BCJNG"):
@@ -205,7 +199,7 @@ class Watcher:
                           f"away {new[1]}]", flush=True)
             self.content(value, here)
 
-    # ---- frames ----------------------------------------------------------
+    # ---- websocket frames ----------------------------------------------
 
     def frame(self, label, payload):
         if isinstance(payload, bytes):
@@ -214,14 +208,14 @@ class Watcher:
             try:
                 msg = json.loads(chunk)
                 result = msg.get("result")
-                if (label == "statsstream" and self.count == 0
-                        and msg.get("type") != 6):
-                    print("RAW PITCH:", chunk[:600], flush=True)
                 if label == "contenthub":
                     self.content(msg.get("arguments", result))
                     continue
-                if msg.get("error"):
-                    print("PITCH ERROR:", msg["error"], flush=True)
+                error = msg.get("error")
+                if isinstance(result, dict):
+                    error = error or result.get("error")
+                if error:
+                    self.pitch_error(error)
                 if msg.get("target") == "MatchEvent":
                     for item in msg.get("arguments") or []:
                         self.pitch(item)
@@ -232,18 +226,22 @@ class Watcher:
             except Exception as exc:
                 print("frame error:", repr(exc), flush=True)
 
+    def pitch_error(self, error):
+        if "not registered" not in str(error):
+            print("PITCH ERROR:", error, flush=True)
+        elif self.on_betano_feed:
+            self.on_betano_feed = False
+            print("\nBetano's feed does not have this match. Open the match "
+                  "in Chrome and click Pitch to read Sportradar.\n",
+                  flush=True)
 
-async def run(args, watcher, finder):
+
+async def run(args, watcher):
     def on_ws(ws):
-        if finder:
-            finder.websocket(ws)
-            return
         for label in ("statsstream", "contenthub"):
             if label in ws.url:
-                print(f"[connected] {ws.url}", flush=True)
                 ws.on("framereceived",
                       lambda p, s=label: watcher.frame(s, p))
-                ws.on("close", lambda _, s=label: print(f"[closed] {s}"))
 
     async with async_playwright() as p:
         ctx = await p.chromium.launch_persistent_context(
@@ -251,8 +249,7 @@ async def run(args, watcher, finder):
             args=["--disable-blink-features=AutomationControlled"],
             viewport={"width": 1440, "height": 900})
         ctx.on("page", lambda pg: pg.on("websocket", on_ws))
-        if finder:
-            ctx.on("request", finder.request)
+        ctx.on("response", watcher.sportradar)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         page.on("websocket", on_ws)
         try:
@@ -260,32 +257,21 @@ async def run(args, watcher, finder):
                             wait_until="domcontentloaded")
         except Exception as exc:
             print("navigate manually:", exc)
-        if finder:
-            print(f"Open match {args.event}, click Pitch, wait 30s, "
-                  f"then close Chrome. Log: {finder.path}")
-        else:
-            print(f"Watching match {args.event}. No need to press Pitch.")
+        print(f"Watching match {args.event}.")
 
         while ctx.pages:
-            if finder:
-                await asyncio.sleep(1)
-                continue
             current = ctx.pages[0]
-            if "betano.ng" in current.url:
-                if not watcher.teams:
-                    try:
+            if watcher.on_betano_feed and "betano.ng" in current.url:
+                try:
+                    if not watcher.teams:
                         watcher.set_teams(await current.evaluate(
                             GET_INFO, INFO_URL.format(args.event)))
-                    except Exception as exc:
-                        print("team names not loaded yet:", exc)
-                try:
                     await current.evaluate(OPEN_PITCH,
                                            [PITCH_URL, args.event])
                 except Exception:
                     pass  # page still loading
             if time.time() - watcher.last > 30:
-                print(f"[no pitch data for 30s, total so far "
-                      f"{watcher.count}]", flush=True)
+                print("[no new events for 30s]", flush=True)
                 watcher.last = time.time()
             await asyncio.sleep(3)
 
@@ -293,14 +279,11 @@ async def run(args, watcher, finder):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--event", required=True, help="football match ID")
-    ap.add_argument("--find", action="store_true",
-                    help="record the site's own tracker requests")
     args = ap.parse_args()
     out_dir = Path("captures")
     out_dir.mkdir(exist_ok=True)
-    finder = Finder(out_dir, args.event) if args.find else None
     try:
-        asyncio.run(run(args, Watcher(args.event, out_dir), finder))
+        asyncio.run(run(args, Watcher(args.event, out_dir)))
     except KeyboardInterrupt:
         print("stopped")
 
