@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-betano_tracker_sniff.py - pitch feed for one football match, no clicking.
+betano_tracker_sniff.py - pitch feed for one football match.
 
 py -m pip install playwright lz4
-py betano_tracker_sniff.py --event MATCH_ID
+py betano_tracker_sniff.py --event MATCH_ID           (watch a match)
+py betano_tracker_sniff.py --event MATCH_ID --find    (record what the site uses)
 """
 import argparse
 import asyncio
@@ -20,6 +21,7 @@ from playwright.async_api import async_playwright
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 RS = "\x1e"
 PITCH_URL = "wss://www.betano.ng/sbpitches/statsstream/matchhub"
+FIND_WORDS = ("pitch", "stats", "tracker", "widget", "visuali", "match")
 
 # our own pitch socket inside the page, reopened if it closes
 OPEN_PITCH = r"""([url, match]) => {
@@ -54,6 +56,37 @@ EVENT_NAMES = {0: "PLAY", 8: "GOAL"}
 
 def clock():
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+class Finder:
+    """Records the requests and sockets the site itself uses."""
+
+    def __init__(self, out_dir, match):
+        self.path = out_dir / f"tracker_log_{match}.txt"
+
+    def log(self, text):
+        print(text[:300], flush=True)
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{clock()} {text[:1500]}\n")
+
+    def request(self, req):
+        if req.resource_type in ("xhr", "fetch", "document"):
+            if any(w in req.url.lower() for w in FIND_WORDS):
+                self.log(f"REQUEST {req.url}")
+
+    def websocket(self, ws):
+        self.log(f"SOCKET {ws.url}")
+        if "contenthub" in ws.url:
+            return
+        seen = {"SENT": 0, "GOT": 0}
+
+        def show(kind, data):
+            if seen[kind] < 5:
+                seen[kind] += 1
+                self.log(f"{kind} {ws.url[:60]} {data!r}")
+
+        ws.on("framesent", lambda d: show("SENT", d))
+        ws.on("framereceived", lambda d: show("GOT", d))
 
 
 class Watcher:
@@ -200,8 +233,11 @@ class Watcher:
                 print("frame error:", repr(exc), flush=True)
 
 
-async def run(args, watcher):
+async def run(args, watcher, finder):
     def on_ws(ws):
+        if finder:
+            finder.websocket(ws)
+            return
         for label in ("statsstream", "contenthub"):
             if label in ws.url:
                 print(f"[connected] {ws.url}", flush=True)
@@ -215,6 +251,8 @@ async def run(args, watcher):
             args=["--disable-blink-features=AutomationControlled"],
             viewport={"width": 1440, "height": 900})
         ctx.on("page", lambda pg: pg.on("websocket", on_ws))
+        if finder:
+            ctx.on("request", finder.request)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         page.on("websocket", on_ws)
         try:
@@ -222,9 +260,16 @@ async def run(args, watcher):
                             wait_until="domcontentloaded")
         except Exception as exc:
             print("navigate manually:", exc)
-        print(f"Watching match {args.event}. No need to press Pitch.")
+        if finder:
+            print(f"Open match {args.event}, click Pitch, wait 30s, "
+                  f"then close Chrome. Log: {finder.path}")
+        else:
+            print(f"Watching match {args.event}. No need to press Pitch.")
 
         while ctx.pages:
+            if finder:
+                await asyncio.sleep(1)
+                continue
             current = ctx.pages[0]
             if "betano.ng" in current.url:
                 if not watcher.teams:
@@ -248,11 +293,14 @@ async def run(args, watcher):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--event", required=True, help="football match ID")
+    ap.add_argument("--find", action="store_true",
+                    help="record the site's own tracker requests")
     args = ap.parse_args()
     out_dir = Path("captures")
     out_dir.mkdir(exist_ok=True)
+    finder = Finder(out_dir, args.event) if args.find else None
     try:
-        asyncio.run(run(args, Watcher(args.event, out_dir)))
+        asyncio.run(run(args, Watcher(args.event, out_dir), finder))
     except KeyboardInterrupt:
         print("stopped")
 
