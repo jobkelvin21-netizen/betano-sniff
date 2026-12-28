@@ -44,7 +44,8 @@ INFO_URL = "/api/statsstream/{}/info/aggregated/?lang=en"
 # runs inside the Betano page, so it uses the same session
 GET_INFO = r"""async url => {
   const r = await fetch(url);
-  return r.ok ? await r.json() : null;
+  const body = r.ok ? await r.json() : {};
+  return {...body, http_status: r.status};
 }"""
 
 # only types we have confirmed; add yellow card etc. once you spot the number
@@ -63,6 +64,7 @@ class Watcher:
         self.feed_score = None
         self.count = 0
         self.teams = {}             # team_id -> "HOME name" / "AWAY name"
+        self.info_shown = False
         self.unknown = out_dir / f"other_events_{match}.txt"
         self.last = time.time()
 
@@ -78,6 +80,9 @@ class Watcher:
         if self.teams:
             print("\n" + " | ".join(f"{v} = {k}"
                                     for k, v in self.teams.items()), flush=True)
+        elif not self.info_shown:
+            self.info_shown = True
+            print("INFO REPLY:", json.dumps(info)[:600], flush=True)
 
     def team(self, team_id):
         if team_id is None:
@@ -176,6 +181,9 @@ class Watcher:
             try:
                 msg = json.loads(chunk)
                 result = msg.get("result")
+                if (label == "statsstream" and self.count == 0
+                        and msg.get("type") != 6):
+                    print("RAW PITCH:", chunk[:600], flush=True)
                 if label == "contenthub":
                     self.content(msg.get("arguments", result))
                     continue
