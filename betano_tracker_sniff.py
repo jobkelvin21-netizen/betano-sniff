@@ -39,6 +39,18 @@ OPEN_PITCH = r"""([url, match]) => {
 }"""
 
 
+INFO_URL = "/api/statsstream/{}/info/aggregated/?lang=en"
+
+# runs inside the Betano page, so it uses the same session
+GET_INFO = r"""async url => {
+  const r = await fetch(url);
+  return r.ok ? await r.json() : null;
+}"""
+
+# only types we have confirmed; add yellow card etc. once you spot the number
+EVENT_NAMES = {0: "PLAY", 8: "GOAL"}
+
+
 def clock():
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
@@ -50,7 +62,30 @@ class Watcher:
         self.team_score = None
         self.feed_score = None
         self.count = 0
+        self.teams = {}             # team_id -> "HOME name" / "AWAY name"
+        self.unknown = out_dir / f"other_events_{match}.txt"
         self.last = time.time()
+
+    # ---- team names ----------------------------------------------------
+
+    def set_teams(self, info):
+        match = ((info or {}).get("data") or {}).get("match") or {}
+        for side in ("home", "away"):
+            team_id = match.get(f"{side}_team_id")
+            if team_id:
+                self.teams[str(team_id)] = (
+                    f"{side.upper()} {match.get(side + '_team')}")
+        if self.teams:
+            print("\n" + " | ".join(f"{v} = {k}"
+                                    for k, v in self.teams.items()), flush=True)
+
+    def team(self, team_id):
+        if team_id is None:
+            return "-"
+        return self.teams.get(str(team_id), f"team {team_id}")
+
+    def scoreline(self, score):
+        return ", ".join(f"{self.team(t)}: {g}" for t, g in score.items())
 
     # ---- pitch feed ----------------------------------------------------
 
@@ -64,11 +99,20 @@ class Watcher:
         self.count += 1
         self.last = time.time()
         data = ev.get("event_data") or {}
-        flags = [k for k in ("is_possession", "is_attack",
-                             "is_dangerous_attack") if data.get(k)]
-        print(f"{clock()} #{self.count} min {ev.get('event_match_minute')} "
-              f"type {ev.get('event_type')} team {data.get('team_id')} "
-              f"{' '.join(flags)}", flush=True)
+        flags = [k[3:].replace("_", " ") for k in (
+                 "is_possession", "is_attack", "is_dangerous_attack")
+                 if data.get(k)]
+        kind = ev.get("event_type")
+        name = EVENT_NAMES.get(kind, f"TYPE {kind}")
+        if kind == 0 and flags:
+            name = ", ".join(flags).upper()
+        line = (f"{clock()} min {ev.get('event_match_minute')} | "
+                f"{self.team(data.get('team_id'))} | {name}")
+        print(line, flush=True)
+        if kind not in EVENT_NAMES:
+            # keep these so card/corner numbers can be worked out
+            with self.unknown.open("a", encoding="utf-8") as fh:
+                fh.write(f"{line} | {json.dumps(ev)}\n")
         if data.get("score"):
             self.score(item, ev, data, snapshot)
 
@@ -78,7 +122,7 @@ class Watcher:
         if old == new:
             return
         exact = item if isinstance(item, str) else json.dumps(item)
-        print(f"\n\a===== PITCH SCORE {old} -> {new} =====")
+        print(f"\n\a===== SCORE  {self.scoreline(new)} =====")
         print(f"EXACT PITCH MESSAGE:\n{exact}", flush=True)
         with self.exact.open("a", encoding="utf-8") as fh:
             fh.write(f"--- {clock()} {old} -> {new}\n{exact}\n")
@@ -90,8 +134,8 @@ class Watcher:
         else:
             scorers = []
         for team in scorers:
-            print(f"\033[32m>>> PITCH GOAL by team {team}, "
-                  f"event_type {ev.get('event_type')}\033[0m", flush=True)
+            print(f"\033[32m>>> GOAL: {self.team(team)} "
+                  f"(min {ev.get('event_match_minute')})\033[0m", flush=True)
 
     # ---- contenthub: home/away check -----------------------------------
 
@@ -175,6 +219,12 @@ async def run(args, watcher):
         while ctx.pages:
             current = ctx.pages[0]
             if "betano.ng" in current.url:
+                if not watcher.teams:
+                    try:
+                        watcher.set_teams(await current.evaluate(
+                            GET_INFO, INFO_URL.format(args.event)))
+                    except Exception as exc:
+                        print("team names not loaded yet:", exc)
                 try:
                     await current.evaluate(OPEN_PITCH,
                                            [PITCH_URL, args.event])
