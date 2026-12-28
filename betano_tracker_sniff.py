@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-betano_tracker_sniff.py - live events from Betano's pitch feed or Sportradar.
+betano_tracker_sniff.py - Betano's own pitch feed for one football match.
 
 py -m pip install playwright lz4
 py betano_tracker_sniff.py --event MATCH_ID
@@ -9,7 +9,6 @@ import argparse
 import asyncio
 import base64
 import json
-import re
 import sys
 import time
 from datetime import datetime
@@ -22,7 +21,6 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 RS = "\x1e"
 PITCH_URL = "wss://www.betano.ng/sbpitches/statsstream/matchhub"
 INFO_URL = "/api/statsstream/{}/info/aggregated/?lang=en"
-GISMO = re.compile(r"sportradar\.com/.*/gismo/(\w+)/(\d+)")
 EVENT_NAMES = {0: "PLAY", 8: "GOAL"}
 
 # our own pitch socket inside the page, reopened if it closes
@@ -57,15 +55,12 @@ class Watcher:
     def __init__(self, match, out_dir):
         self.match = match
         self.out_dir = out_dir
-        self.teams = {}              # team_id -> "HOME name" / "AWAY name"
+        self.teams = {}             # team_id -> "HOME name" / "AWAY name"
         self.team_score = None
         self.feed_score = None
-        self.on_betano_feed = True   # False once Betano says it has no match
-        self.sr_seen = set()
-        self.sr_scores = {}
+        self.provider = None
+        self.skip = False           # True if Betano's feed lacks the match
         self.last = time.time()
-
-    # ---- Betano pitch feed ---------------------------------------------
 
     def set_teams(self, info):
         match = ((info or {}).get("data") or {}).get("match") or {}
@@ -90,6 +85,10 @@ class Watcher:
         except (ValueError, AttributeError):
             return
         self.last = time.time()
+        provider = ev.get("event_provider_type")
+        if provider and provider != self.provider:
+            self.provider = provider
+            print(f"DATA PROVIDER: {provider}", flush=True)
         data = ev.get("event_data") or {}
         flags = [k[3:].replace("_", " ") for k in (
                  "is_possession", "is_attack", "is_dangerous_attack")
@@ -129,48 +128,6 @@ class Watcher:
             print(f"\033[32m>>> GOAL: {self.team(team)} "
                   f"(min {ev.get('event_match_minute')})\033[0m", flush=True)
 
-    # ---- Sportradar tracker --------------------------------------------
-
-    async def sportradar(self, resp):
-        found = GISMO.search(resp.url)
-        if not found:
-            return
-        kind, sr_id = found.groups()
-        if not kind.startswith(("match_", "stats_match")):
-            return
-        try:
-            body = await resp.json()
-            path = self.out_dir / f"sr_{sr_id}.jsonl"
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"at": clock(), "kind": kind,
-                                     "body": body}) + "\n")
-            for doc in body.get("doc") or []:
-                if isinstance(doc.get("data"), dict):
-                    self.sr_data(sr_id, doc["data"])
-        except Exception as exc:
-            print(f"{kind}: could not read reply: {exc!r}", flush=True)
-
-    def sr_data(self, sr_id, data):
-        result = (data.get("match") or {}).get("result") or {}
-        score = (result.get("home"), result.get("away"))
-        if None not in score and self.sr_scores.get(sr_id) != score:
-            self.sr_scores[sr_id] = score
-            self.last = time.time()
-            print(f"{clock()} [SR {sr_id}] SCORE {score[0]} - {score[1]}",
-                  flush=True)
-
-        for ev in data.get("events") or []:
-            key = (sr_id, ev.get("_id"), ev.get("type"))
-            if key in self.sr_seen:
-                continue
-            self.sr_seen.add(key)
-            self.last = time.time()
-            print(f"{clock()} [SR {sr_id}] min {ev.get('time')} | "
-                  f"{ev.get('team') or '-'} | "
-                  f"{ev.get('name') or ev.get('type')}", flush=True)
-
-    # ---- contenthub: home/away score check -----------------------------
-
     def content(self, node, inside=False):
         if isinstance(node, str) and node.startswith("BCJNG"):
             try:
@@ -199,8 +156,6 @@ class Watcher:
                           f"away {new[1]}]", flush=True)
             self.content(value, here)
 
-    # ---- websocket frames ----------------------------------------------
-
     def frame(self, label, payload):
         if isinstance(payload, bytes):
             return
@@ -214,8 +169,10 @@ class Watcher:
                 error = msg.get("error")
                 if isinstance(result, dict):
                     error = error or result.get("error")
-                if error:
-                    self.pitch_error(error)
+                if "not registered" in str(error):
+                    self.skip = True
+                elif error:
+                    print("PITCH ERROR:", error, flush=True)
                 if msg.get("target") == "MatchEvent":
                     for item in msg.get("arguments") or []:
                         self.pitch(item)
@@ -225,15 +182,6 @@ class Watcher:
                 continue
             except Exception as exc:
                 print("frame error:", repr(exc), flush=True)
-
-    def pitch_error(self, error):
-        if "not registered" not in str(error):
-            print("PITCH ERROR:", error, flush=True)
-        elif self.on_betano_feed:
-            self.on_betano_feed = False
-            print("\nBetano's feed does not have this match. Open the match "
-                  "in Chrome and click Pitch to read Sportradar.\n",
-                  flush=True)
 
 
 async def run(args, watcher):
@@ -249,7 +197,6 @@ async def run(args, watcher):
             args=["--disable-blink-features=AutomationControlled"],
             viewport={"width": 1440, "height": 900})
         ctx.on("page", lambda pg: pg.on("websocket", on_ws))
-        ctx.on("response", watcher.sportradar)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         page.on("websocket", on_ws)
         try:
@@ -257,11 +204,11 @@ async def run(args, watcher):
                             wait_until="domcontentloaded")
         except Exception as exc:
             print("navigate manually:", exc)
-        print(f"Watching match {args.event}.")
+        print(f"Watching match {args.event}. No need to press Pitch.")
 
-        while ctx.pages:
+        while ctx.pages and not watcher.skip:
             current = ctx.pages[0]
-            if watcher.on_betano_feed and "betano.ng" in current.url:
+            if "betano.ng" in current.url:
                 try:
                     if not watcher.teams:
                         watcher.set_teams(await current.evaluate(
@@ -271,9 +218,13 @@ async def run(args, watcher):
                 except Exception:
                     pass  # page still loading
             if time.time() - watcher.last > 30:
-                print("[no new events for 30s]", flush=True)
+                print("[no pitch data for 30s]", flush=True)
                 watcher.last = time.time()
             await asyncio.sleep(3)
+
+        if watcher.skip:
+            print(f"SKIP {args.event}: not on Betano's own pitch feed.")
+            await ctx.close()
 
 
 def main():
