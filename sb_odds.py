@@ -2,11 +2,11 @@
 """
 pip install -U websockets playwright
 
-1) once, on a LIVE match:  python sb_ws.py capture "<match url>"
-2) browserless:            python sb_ws.py run
-   another match:          python sb_ws.py run --match 123 --tournament 456
+py sb_odds.py capture "<live match url>"     (once per match)
+py sb_odds.py run                            (browserless, prints everything live)
+py sb_odds.py run --only 18,68               (only these markets)
 """
-import argparse, asyncio, base64, json, re, time
+import argparse, asyncio, base64, json, re, sys, time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -14,10 +14,18 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 import websockets
 
 SAVE = Path("sb_sub.json")
+LOG = Path("sb_live.log")
 
 
 def now():
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def out(line, log):
+    line = f"{now()}  {line}"
+    print(line, flush=True)
+    log.write(line + "\n")
+    log.flush()
 
 
 async def capture(url):
@@ -31,7 +39,7 @@ async def capture(url):
 
         def on_sent(f):
             text = str(getattr(f, "payload", f))
-            if text.startswith("4"):          # connect (40) and events (42)
+            if text.startswith("4"):
                 got["sent"].append(text)
 
         ws.on("framesent", on_sent)
@@ -57,29 +65,28 @@ async def capture(url):
     print(f"Saved {len(got['sent'])} frames to {SAVE}")
 
 
-def show(text, only):
-    if not text.startswith("42"):
-        return
+def decode(text):
+    """Return the readable content of a frame. Falls back to the raw frame."""
     try:
-        body = json.loads(text[2:])[1]
+        body = json.loads(text[text.index("["):])[1]
         if isinstance(body.get("data"), str):
             body = json.loads(body["data"])
         raw = body["body"]
-        data = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)))
+        return base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace")
     except Exception:
-        return
-    if not isinstance(data, list) or not data:
-        return                                # counters etc.
-    topic = str(data[0]).split("^")
-    if topic[-1] not in ("odds", "status") or len(topic) < 8:
-        return
-    market, spec = topic[5], topic[6]
-    if only and market not in only:
-        return
-    print(f"{now()}  {topic[-1]:6} mkt {market} {spec}  {data[1:]}", flush=True)
+        return text
 
 
-async def run(a):
+def wanted(content, only):
+    if not only:
+        return True
+    try:
+        return str(json.loads(content)[0]).split("^")[5] in only
+    except Exception:
+        return False
+
+
+async def run(a, log):
     cfg = json.loads(SAVE.read_text())
     u = urlsplit(cfg["ws"])
     q = [(k, v) for k, v in parse_qsl(u.query) if k not in ("sid", "t")]
@@ -93,13 +100,19 @@ async def run(a):
         frames = [re.sub(r"sr:tournament:\d+", f"sr:tournament:{a.tournament}", f) for f in frames]
     only = {x for x in a.only.split(",") if x}
 
-    async def heartbeat(ws, every):           # EIO3: the client pings
+    async def ping(ws, every):                # EIO3: the client pings
         while True:
             await asyncio.sleep(every)
             await ws.send("2")
 
+    async def alive(stats):                   # proof it is still running
+        while True:
+            await asyncio.sleep(10)
+            out(f"-- alive: {stats['n']} data messages, "
+                f"last {time.time() - stats['last']:.0f}s ago", log)
+
     while True:
-        task = None
+        tasks = []
         try:
             async with websockets.connect(
                     url, origin=cfg["origin"], user_agent_header=cfg["ua"],
@@ -108,28 +121,36 @@ async def run(a):
                 info = json.loads(hello[1:])
                 if eio == "4" and not any(f.startswith("40") for f in frames):
                     await ws.send("40")
-                    await ws.recv()
                 for f in frames:
                     await ws.send(f)
-                print(f"{now()}  connected, {len(frames)} frames sent", flush=True)
+                out(f"connected, {len(frames)} frames sent", log)
+                stats = {"n": 0, "last": time.time()}
+                tasks.append(asyncio.create_task(alive(stats)))
                 if eio == "3":
-                    task = asyncio.create_task(
-                        heartbeat(ws, info.get("pingInterval", 25000) / 1000))
+                    tasks.append(asyncio.create_task(
+                        ping(ws, info.get("pingInterval", 25000) / 1000)))
                 while True:
                     msg = await asyncio.wait_for(ws.recv(), timeout=60)
                     if msg == "2":            # EIO4: the server pings
                         await ws.send("3")
-                    else:
-                        show(msg, only)
+                        continue
+                    if msg == "3" or str(msg).startswith("40"):
+                        continue
+                    stats["n"] += 1
+                    stats["last"] = time.time()
+                    content = decode(str(msg))
+                    if wanted(content, only):
+                        out(content, log)
         except Exception as e:
-            print(f"{now()}  reconnecting: {type(e).__name__}: {e}", flush=True)
+            out(f"reconnecting: {type(e).__name__}: {e}", log)
             await asyncio.sleep(2)
         finally:
-            if task:
-                task.cancel()
+            for t in tasks:
+                t.cancel()
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["capture", "run"])
     ap.add_argument("url", nargs="?")
@@ -138,6 +159,10 @@ if __name__ == "__main__":
     ap.add_argument("--only", default="", help="market ids, e.g. 18,68")
     a = ap.parse_args()
     try:
-        asyncio.run(capture(a.url) if a.mode == "capture" else run(a))
+        if a.mode == "capture":
+            asyncio.run(capture(a.url))
+        else:
+            with LOG.open("a", encoding="utf-8") as log:
+                asyncio.run(run(a, log))
     except KeyboardInterrupt:
         pass
