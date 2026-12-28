@@ -1,44 +1,203 @@
-# py find_teams.py 70110 77232
+#!/usr/bin/env python3
+"""
+betano_tracker_sniff.py - pitch feed for one football match, no clicking.
+
+py -m pip install playwright lz4
+py betano_tracker_sniff.py --event MATCH_ID
+"""
+import argparse
 import asyncio
+import base64
+import json
 import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import lz4.frame
 from playwright.async_api import async_playwright
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-IDS = sys.argv[1:]
+RS = "\x1e"
+PITCH_URL = "wss://www.betano.ng/sbpitches/statsstream/matchhub"
+
+# our own pitch socket inside the page, reopened if it closes
+OPEN_PITCH = r"""([url, match]) => {
+  const old = window.__pitch;
+  if (old && old.readyState < 2) return;
+  const ws = new WebSocket(url);
+  window.__pitch = ws;
+  ws.onopen = () => {
+    ws.send('{"protocol":"json","version":1}\x1e');
+    ws.send(JSON.stringify({arguments: [match], invocationId: "0",
+                            target: "Subscribe", type: 1}) + "\x1e");
+    const timer = setInterval(() => {
+      if (ws.readyState === 1) ws.send('{"type":6}\x1e');
+      else clearInterval(timer);
+    }, 10000);
+  };
+}"""
 
 
-def check(source, text):
-    for team in IDS:
-        at = text.find(team)
-        if at >= 0:
-            print(f"\n=== {team} in {source}")
-            print(text[max(0, at - 300):at + 300], flush=True)
+def clock():
+    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
 
-async def on_response(response):
-    if "json" in response.headers.get("content-type", ""):
+class Watcher:
+    def __init__(self, match, out_dir):
+        self.match = match
+        self.exact = out_dir / "pitch_goals.txt"
+        self.team_score = None
+        self.feed_score = None
+        self.count = 0
+        self.last = time.time()
+
+    # ---- pitch feed ----------------------------------------------------
+
+    def pitch(self, item, snapshot=False):
         try:
-            check(response.url, await response.text())
-        except Exception:
-            pass
+            ev = json.loads(item) if isinstance(item, str) else item
+            if str(ev.get("sportsbook_match_id")) != self.match:
+                return
+        except (ValueError, AttributeError):
+            return
+        self.count += 1
+        self.last = time.time()
+        data = ev.get("event_data") or {}
+        flags = [k for k in ("is_possession", "is_attack",
+                             "is_dangerous_attack") if data.get(k)]
+        print(f"{clock()} #{self.count} min {ev.get('event_match_minute')} "
+              f"type {ev.get('event_type')} team {data.get('team_id')} "
+              f"{' '.join(flags)}", flush=True)
+        if data.get("score"):
+            self.score(item, ev, data, snapshot)
+
+    def score(self, item, ev, data, snapshot):
+        new = {str(r["team_id"]): int(r["goals"]) for r in data["score"]}
+        old, self.team_score = self.team_score, new
+        if old == new:
+            return
+        exact = item if isinstance(item, str) else json.dumps(item)
+        print(f"\n\a===== PITCH SCORE {old} -> {new} =====")
+        print(f"EXACT PITCH MESSAGE:\n{exact}", flush=True)
+        with self.exact.open("a", encoding="utf-8") as fh:
+            fh.write(f"--- {clock()} {old} -> {new}\n{exact}\n")
+
+        if old is not None:
+            scorers = [t for t in new if new[t] > old.get(t, 0)]
+        elif ev.get("event_type") == 8 and not snapshot:
+            scorers = [str(data.get("team_id"))]
+        else:
+            scorers = []
+        for team in scorers:
+            print(f"\033[32m>>> PITCH GOAL by team {team}, "
+                  f"event_type {ev.get('event_type')}\033[0m", flush=True)
+
+    # ---- contenthub: home/away check -----------------------------------
+
+    def content(self, node, inside=False):
+        if isinstance(node, str) and node.startswith("BCJNG"):
+            try:
+                node = json.loads(lz4.frame.decompress(base64.b64decode(node)))
+            except Exception as exc:
+                print("DECODE FAILED:", exc)
+                return
+        if isinstance(node, list):
+            for item in node:
+                self.content(item, inside)
+            return
+        if not isinstance(node, dict):
+            return
+        if "eventId" in node:
+            inside = str(node["eventId"]) == self.match
+        elif str(node.get("id")) == self.match:
+            inside = True
+        for key, value in node.items():
+            here = inside or key == self.match
+            if (here and key == "score" and isinstance(value, dict)
+                    and "home" in value and "away" in value):
+                new = (value["home"], value["away"])
+                if new != self.feed_score:
+                    self.feed_score = new
+                    print(f"\n[{clock()} CONTENTHUB home {new[0]} - "
+                          f"away {new[1]}]", flush=True)
+            self.content(value, here)
+
+    # ---- frames ----------------------------------------------------------
+
+    def frame(self, label, payload):
+        if isinstance(payload, bytes):
+            return
+        for chunk in payload.split(RS):
+            try:
+                msg = json.loads(chunk)
+                result = msg.get("result")
+                if label == "contenthub":
+                    self.content(msg.get("arguments", result))
+                    continue
+                if msg.get("error"):
+                    print("PITCH ERROR:", msg["error"], flush=True)
+                if msg.get("target") == "MatchEvent":
+                    for item in msg.get("arguments") or []:
+                        self.pitch(item)
+                elif isinstance(result, dict):
+                    self.pitch(result.get("data"), snapshot=True)
+            except ValueError:
+                continue
+            except Exception as exc:
+                print("frame error:", repr(exc), flush=True)
 
 
-def on_ws(ws):
-    ws.on("framereceived",
-          lambda p: isinstance(p, str) and check(ws.url, p))
+async def run(args, watcher):
+    def on_ws(ws):
+        for label in ("statsstream", "contenthub"):
+            if label in ws.url:
+                print(f"[connected] {ws.url}", flush=True)
+                ws.on("framereceived",
+                      lambda p, s=label: watcher.frame(s, p))
+                ws.on("close", lambda _, s=label: print(f"[closed] {s}"))
 
-
-async def main():
     async with async_playwright() as p:
-        browser = await p.chromium.launch(channel="chrome", headless=False)
-        page = await browser.new_page()
-        page.on("response", on_response)
+        ctx = await p.chromium.launch_persistent_context(
+            "./betano-profile", channel="chrome", headless=False,
+            args=["--disable-blink-features=AutomationControlled"],
+            viewport={"width": 1440, "height": 900})
+        ctx.on("page", lambda pg: pg.on("websocket", on_ws))
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         page.on("websocket", on_ws)
-        await page.goto("https://www.betano.ng/",
-                        wait_until="domcontentloaded")
-        print("Open the match and press Pitch.", flush=True)
-        while not page.is_closed():
-            await page.wait_for_timeout(300)
+        try:
+            await page.goto("https://www.betano.ng/",
+                            wait_until="domcontentloaded")
+        except Exception as exc:
+            print("navigate manually:", exc)
+        print(f"Watching match {args.event}. No need to press Pitch.")
+
+        while ctx.pages:
+            current = ctx.pages[0]
+            if "betano.ng" in current.url:
+                try:
+                    await current.evaluate(OPEN_PITCH,
+                                           [PITCH_URL, args.event])
+                except Exception:
+                    pass  # page still loading
+            if time.time() - watcher.last > 30:
+                print(f"[no pitch data for 30s, total so far "
+                      f"{watcher.count}]", flush=True)
+                watcher.last = time.time()
+            await asyncio.sleep(3)
 
 
-asyncio.run(main())
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--event", required=True, help="football match ID")
+    args = ap.parse_args()
+    out_dir = Path("captures")
+    out_dir.mkdir(exist_ok=True)
+    try:
+        asyncio.run(run(args, Watcher(args.event, out_dir)))
+    except KeyboardInterrupt:
+        print("stopped")
+
+
+if __name__ == "__main__":
+    main()
