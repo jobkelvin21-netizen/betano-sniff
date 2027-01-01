@@ -25,6 +25,10 @@ WORDS = re.compile(
 
 async def run(event):
     def write(tag, url, data=""):
+        if isinstance(data, str) and (
+                "NewLiveOverviewDiffs" in data
+                or data.strip(" \x1e") == '{"type":6}'):
+            return  # odds list and keep-alive noise
         if isinstance(data, bytes):
             data = "b64:" + base64.b64encode(data[:1500]).decode()
         now = datetime.now().strftime("%H:%M:%S.%f")[:-3]
