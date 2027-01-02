@@ -35,12 +35,15 @@ class Sportradar:
                     continue
                 self.seen.add(ev.get("_id"))
                 age = time.time() - ev["uts"] if ev.get("uts") else None
-                if age is not None and age > 60 and ev.get("type") != "goal":
+                name = ev.get("name") or ev.get("type")
+                if name in ("matchsituation", "Pitch coordinates"):
+                    continue  # noise
+                if age is not None and age > 30 and ev.get("type") != "goal":
                     continue  # old history
                 late = "" if age is None else f" | {age:.0f}s old"
                 print(f"{b.clock()} SR min {ev.get('time')} | "
                       f"{ev.get('team', '-')} | "
-                      f"{ev.get('name') or ev.get('type')}{late}", flush=True)
+                      f"{name}{late}", flush=True)
 
     async def response(self, res):
         if "sportradar.com" in res.url and "/match_timeline" in res.url:
@@ -48,6 +51,26 @@ class Sportradar:
                 self.feed(await res.json())
             except Exception as exc:
                 print("SR error:", repr(exc), flush=True)
+
+
+FIND_LINK = """id => document.querySelector(`a[href*="/${id}"]`)?.href"""
+
+
+async def open_match(page, args):
+    url = args.url
+    if not url:
+        await page.goto("https://www.betano.ng/live/",
+                        wait_until="domcontentloaded")
+        for _ in range(15):
+            url = await page.evaluate(FIND_LINK, args.event)
+            if url:
+                break
+            await asyncio.sleep(1)
+    if url:
+        await page.goto(url, wait_until="domcontentloaded")
+        print("Match opened.")
+    else:
+        print("Match link not found: run again with --url MATCH_PAGE_LINK")
 
 
 async def run(args):
@@ -71,11 +94,9 @@ async def run(args):
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         page.on("websocket", on_ws)
         try:
-            await page.goto("https://www.betano.ng/",
-                            wait_until="domcontentloaded")
+            await open_match(page, args)
         except Exception as exc:
             print("navigate manually:", exc)
-        print(f"Open match {args.event} and press Pitch.")
         told = False
         while ctx.pages:
             current = ctx.pages[0]
@@ -97,6 +118,7 @@ async def run(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--event", required=True, help="football match ID")
+    ap.add_argument("--url", help="match page link, if not found by ID")
     try:
         asyncio.run(run(ap.parse_args()))
     except KeyboardInterrupt:
